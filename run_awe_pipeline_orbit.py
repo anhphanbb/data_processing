@@ -78,7 +78,10 @@ def permanent_paths(args):
         server = args.server_root.expanduser().resolve()
         if not server.is_dir():
             raise FileNotFoundError(f'Server root unavailable: {server}')
-        for level in ('l1r', 'l1a', 'l3a', 'l3c'):
+        server_levels = ('l1r', 'l1a', 'l3a', 'l3c')
+        if getattr(args, 'save_l2a', False):
+            server_levels += ('l2a',)
+        for level in server_levels:
             paths[level] = (server/level/f'{args.year:04d}'/f'{args.month:02d}{suffix}' if suffix is not None
                             else server/level/version/f'{args.year:04d}'/f'{args.month:02d}')
         paths['master'] = paths['l1r']
@@ -91,7 +94,7 @@ def product_target(source, level, paths, permanent):
 
 
 def print_storage(permanent, args):
-    for level in ('master', 'l1r', 'l1a', 'l3a', 'l3c'):
+    for level in ('master', 'l1r', 'l1a', 'l2a', 'l3a', 'l3c'):
         print(f'Final {level}: {permanent[level]}', flush=True)
     print(f'Logs: {args.logs_root.expanduser().resolve()}', flush=True)
 

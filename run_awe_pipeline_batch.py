@@ -71,6 +71,7 @@ SAVE_L0C = False  # Save processed L0C to SOC_ROOT/l0c/YYYY/MM
 SAVE_L0D = False
 SAVE_L1F = False
 SAVE_L1R = True
+SAVE_L2A = False  # Keep L2A local unless server publication is requested.
 CONTINUE_ON_ERROR = True
 OVERWRITE = True  # Set True to reprocess and replace matching outputs
 START_STEP = 0  # 0: copy/remove glare; 1: existing L0C; 2: existing L0C + L0D
@@ -661,6 +662,8 @@ def main(argv=None):
     p.add_argument('--month',type=int,default=MONTH)
     p.add_argument('--soc-root',type=Path,default=SOC_ROOT)
     p.add_argument('--save-to-server',action=argparse.BooleanOptionalAction,default=SAVE_TO_SERVER)
+    p.add_argument('--save-l2a', action=argparse.BooleanOptionalAction, default=SAVE_L2A,
+                   help='With --save-to-server, publish L2A to the server instead of keeping it locally.')
     p.add_argument('--server-root',type=Path,default=SERVER_ROOT)
     p.add_argument('--version-folder',default=VERSION_FOLDER)
     p.add_argument('--month-suffix',default=None,help='Publish to LEVEL/YYYY/MM+SUFFIX instead of LEVEL/VERSION/YYYY/MM (example: v02p1)')
