@@ -41,6 +41,13 @@ SCRIPTS = {
 PYTHON_EXE = sys.executable
 ML_PYTHON_EXE = sys.executable
 L0C_SOURCE_ROOT = Path(r'Y:\soc\l0c\version02')
+# --input-level l0b converts L0B to raw L0C before step 0 (l0b_to_l0c.py).
+INPUT_LEVEL = 'l0c'
+L0B_SOURCE_ROOT = Path(r'Y:\moc\l0b')  # Month folder: ROOT/YYYY/MM + L0B_MONTH_SUFFIX
+L0B_MONTH_SUFFIX = '_v02'
+L0B_MAPS = Path(r'Y:\soc\public\ludger\awe_newgeo_to_l0c')  # bck_to_p1[24]_grnd_11.map
+L0B_ALTITUDE = 85.0  # OH emission altitude in km; matched official v02 L0C byte for byte
+L0B_CONVERTER = SCRIPT_DIR / 'l0b_to_l0c.py'
 GLARE_CSV = None  # None: SCRIPT_DIR/csv/all_months.csv
 SAVE_L0C = False  # Save processed L0C to SOC_ROOT/l0c/YYYY/MM
 SAVE_L0D = False
@@ -59,6 +66,8 @@ FILTERS = ('q20', 'p12', 'p14', 'bkg')
 LEVELS = ('l0c','l0d','l1f','l1r','l1c','l1a','l2a','l3a','l3c')
 LABELS = {0:'Copy / remove glare',1:'MLSPB',2:'Filter / flat-field',3:'Regrid',4:'MLCloud',5:'Co-add',6:'Temperature / swaths'}
 INPUT_RE = re.compile(r'^awe_l0c_(q20|p12|p14|bkg)_(\d{7}T\d{4})_(\d{5})_(v\d+)(.*?)\.nc$', re.I)
+L0B_RE = re.compile(r'^awe_l0b_(q20|p12|p14|bkg)_(\d{7}T\d{4})_(\d{5})_(v\d+)(.*?)\.nc$', re.I)
+L0B_MAP_NAMES = ('bck_to_p12_grnd_11.map', 'bck_to_p14_grnd_11.map')
 
 
 def month_paths(root, year, month):
@@ -99,11 +108,11 @@ def print_storage(permanent, args):
     print(f'Logs: {args.logs_root.expanduser().resolve()}', flush=True)
 
 
-def discover_orbits(folder, requested=None):
+def discover_orbits(folder, requested=None, pattern=INPUT_RE, label='L0C'):
     """Select v02 inputs only; reject duplicate filters or mismatched timestamps."""
     groups = {}
     for path in sorted(folder.glob('*.nc')):
-        m = INPUT_RE.fullmatch(path.name)
+        m = pattern.fullmatch(path.name)
         if not m: continue
         filt, stamp, orbit, version, suffix = m.groups()
         if version.lower() != 'v02': continue
@@ -111,23 +120,88 @@ def discover_orbits(folder, requested=None):
         if requested and orbit not in requested: continue
         group = groups.setdefault(orbit, {})
         if filt in group:
-            raise ValueError(f'Multiple L0C {filt} files for orbit {orbit}; isolate one v02 file: {folder}')
+            raise ValueError(f'Multiple {label} {filt} files for orbit {orbit}; isolate one v02 file: {folder}')
         group[filt] = path
     if requested and requested - groups.keys():
         raise ValueError(f'Orbits not found: {sorted(requested - groups.keys())}')
     for orbit, group in groups.items():
         if set(group) != set(FILTERS):
-            raise ValueError(f'Orbit {orbit}: missing L0C {sorted(set(FILTERS)-group.keys())}')
-        identities = {INPUT_RE.fullmatch(p.name).groups()[1:4] for p in group.values()}
+            raise ValueError(f'Orbit {orbit}: missing {label} {sorted(set(FILTERS)-group.keys())}')
+        identities = {pattern.fullmatch(p.name).groups()[1:4] for p in group.values()}
         if len(identities) != 1:
-            raise ValueError(f'Orbit {orbit}: L0C timestamps/versions do not match')
-    if not groups: raise FileNotFoundError(f'No complete v02 L0C orbits in {folder}')
+            raise ValueError(f'Orbit {orbit}: {label} timestamps/versions do not match')
+    if not groups: raise FileNotFoundError(f'No complete v02 {label} orbits in {folder}')
     return dict(sorted(groups.items()))
+
+
+def from_l0b(args):
+    return getattr(args, 'input_level', 'l0c') == 'l0b'
+
+
+def add_l0b_arguments(p):
+    g = p.add_argument_group('L0B input', 'Convert L0B to raw L0C before step 0 (requires --start-step 0).')
+    g.add_argument('--input-level', choices=('l0c', 'l0b'), default=INPUT_LEVEL,
+                   help='Raw input level for step 0 (default: %(default)s)')
+    g.add_argument('--l0b-source-root', type=Path, default=L0B_SOURCE_ROOT,
+                   help='L0B month folder is ROOT/YYYY/MM plus --l0b-month-suffix (default: %(default)s)')
+    g.add_argument('--l0b-month-suffix', default=L0B_MONTH_SUFFIX, help='Default: %(default)s')
+    g.add_argument('--l0b-folder', type=Path, help='Exact L0B folder; overrides the root and suffix')
+    g.add_argument('--l0b-maps', type=Path, default=L0B_MAPS,
+                   help='Folder holding the two 11-sample background maps (default: %(default)s)')
+    g.add_argument('--l0b-altitude', type=float, default=L0B_ALTITUDE,
+                   help='OH emission altitude in km for the viewing-angle correction (default: %(default)s)')
+
+
+def check_l0b_arguments(p, args):
+    if not from_l0b(args): return
+    if args.start_step != 0: p.error('--input-level l0b requires --start-step 0')
+    if not (0 < args.l0b_altitude < 1000): p.error('--l0b-altitude must be between 0 and 1000 km')
+
+
+def l0b_folder(args):
+    if args.l0b_folder is not None:
+        return args.l0b_folder.expanduser().resolve()
+    return (args.l0b_source_root/f'{args.year:04d}'/f'{args.month:02d}{args.l0b_month_suffix}').expanduser().resolve()
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for block in iter(lambda: stream.read(2**22), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def l0b_identity(args):
+    """Converter, maps and altitude, hashed once per run and stored in each receipt."""
+    maps = args.l0b_maps.expanduser().resolve()
+    for name in L0B_MAP_NAMES:
+        if not (maps/name).is_file(): raise FileNotFoundError(f'L0B background map: {maps/name}')
+    converter = Path(L0B_CONVERTER).resolve()
+    if not converter.is_file(): raise FileNotFoundError(f'L0B converter: {converter}')
+    args.l0b_maps = maps
+    return {'converter': [str(converter), sha256_file(converter)],
+            'maps': [[str(maps/name), sha256_file(maps/name)] for name in L0B_MAP_NAMES],
+            'altitude': args.l0b_altitude}
+
+
+def discover_inputs(args, permanent, requested):
+    """Local raw inputs: complete L0B or L0C orbits for this run."""
+    folder = input_folder(args, permanent)
+    if from_l0b(args):
+        args.l0b_identity = l0b_identity(args)
+        print(f'L0B source: {folder}; maps: {args.l0b_maps}; altitude: {args.l0b_altitude} km', flush=True)
+        return discover_orbits(folder, requested, L0B_RE, 'L0B')
+    return discover_orbits(folder, requested)
 
 
 def input_folder(args, permanent):
     if args.start_step != 0:
         return permanent['l0c']
+    if from_l0b(args):
+        args.glare_csv = (args.glare_csv or SCRIPT_DIR/'csv'/'all_months.csv').expanduser().resolve()
+        if not args.glare_csv.is_file(): raise FileNotFoundError(f'Glare CSV: {args.glare_csv}')
+        return l0b_folder(args)
     source = (args.l0c_source_root / f'{args.year:04d}' / f'{args.month:02d}').expanduser().resolve()
     if source == permanent['l0c'].resolve():
         raise ValueError('Raw L0C source and processed L0C destination must differ.')
@@ -143,6 +217,46 @@ def make_glare_command(group, paths, args):
             '--overwrite','--files',*[str(group[f]) for f in FILTERS]]
 
 
+def conversion_folder(paths, orbit):
+    # Beside the level folders, so relocation and level cleanup never touch it.
+    return paths['l0c'].parent/'l0b_to_l0c'/orbit
+
+
+def converted_group(group, folder):
+    return {f: folder/group[f].name.replace('_l0b_', '_l0c_', 1) for f in FILTERS}
+
+
+def make_l0b_command(group, folder, args):
+    return [str(PYTHON_EXE),'-u',str(Path(L0B_CONVERTER).resolve()),str(group['p12']),
+            str(args.l0b_maps),str(folder),'--altitude',repr(float(args.l0b_altitude))]
+
+
+def convert_l0b(orbit, group, paths, args, logdir, records):
+    """Write raw L0C for one orbit into the workspace; the glare step reads it."""
+    folder = conversion_folder(paths, orbit)
+    if folder.exists(): shutil.rmtree(folder)  # Partial output of an earlier attempt here.
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    print(f'Orbit {orbit}, L0B to L0C at {args.l0b_altitude} km',flush=True)
+    tick = time.perf_counter()
+    run_logged(make_l0b_command(group,folder,args),SCRIPT_DIR,logdir/'step_l0b.log')
+    converted = converted_group(group, folder)
+    validate_files([{'path':str(converted[f]),'variables':['Radiance','Latitude','Longitude','Epoch']}
+                    for f in FILTERS],logdir,'l0b')
+    records.append({'step':'l0b','seconds':round(time.perf_counter()-tick,2),'validated':True,
+                    'altitude_km':args.l0b_altitude})
+    return converted
+
+
+def print_preparation(orbit, group, paths, args):
+    """Dry-run view of the commands prepare_l0c would run for local inputs."""
+    if args.start_step != 0: return
+    if from_l0b(args):
+        folder = conversion_folder(paths, orbit)
+        print(subprocess.list2cmdline(make_l0b_command(group,folder,args)))
+        group = converted_group(group, folder)
+    print(subprocess.list2cmdline(make_glare_command(group,paths,args)))
+
+
 def prepare_l0c(orbit, group, paths, args, logdir, records):
     source = getattr(args, 'ssh_source', None)
     if source is not None:
@@ -150,11 +264,16 @@ def prepare_l0c(orbit, group, paths, args, logdir, records):
     if args.start_step != 0:
         for filt in FILTERS: shutil.copy2(group[filt],paths['l0c']/group[filt].name)
         return
+    if from_l0b(args):
+        group = convert_l0b(orbit, group, paths, args, logdir, records)
     print(f'Orbit {orbit}, step 0: {LABELS[0]}',flush=True)
     tick = time.perf_counter()
     run_logged(make_glare_command(group,paths,args),Path(SCRIPTS[0]).resolve().parent,logdir/'step_0.log')
     validate_outputs(0,paths,orbit,logdir)
     records.append({'step':0,'seconds':round(time.perf_counter()-tick,2),'validated':True})
+    if from_l0b(args):
+        # Glare removal wrote its own copies; the converted raw L0C is no longer needed.
+        shutil.rmtree(conversion_folder(paths, orbit))
 
 
 def make_command(step, paths, workers):
@@ -375,12 +494,15 @@ def validate_child(specification):
     print(f'Validated {len(json.loads(Path(specification).read_text()))} NetCDF product(s).')
 
 
-def validate_outputs(step, paths, orbit, logdir):
-    checks = expected_outputs(step,paths,orbit)
-    spec = logdir/f'validate_{step}.json'
+def validate_files(checks, logdir, name):
+    spec = logdir/f'validate_{name}.json'
     spec.write_text(json.dumps(checks,indent=2),encoding='utf-8')
     run_logged([str(PYTHON_EXE),'-u',str(Path(__file__).resolve()),'--validate-child',str(spec)],
-               SCRIPT_DIR,logdir/f'validate_{step}.log')
+               SCRIPT_DIR,logdir/f'validate_{name}.log')
+
+
+def validate_outputs(step, paths, orbit, logdir):
+    validate_files(expected_outputs(step,paths,orbit),logdir,step)
 
 
 def fingerprint(group, args):
@@ -398,6 +520,9 @@ def fingerprint(group, args):
                           for p in [Path(__file__),*[SCRIPTS[s] for s in range(args.start_step,7)]]]}
     if args.start_step == 0:
         payload['glare_csv'] = [str(args.glare_csv),hashlib.sha256(args.glare_csv.read_bytes()).hexdigest()]
+    if from_l0b(args):
+        # Added only for L0B input, so existing L0C-input receipts keep matching.
+        payload['l0b'] = args.l0b_identity
     return hashlib.sha256(json.dumps(payload,sort_keys=True).encode()).hexdigest()
 
 
@@ -521,15 +646,17 @@ def main(argv=None):
                    default=CONTINUE_ON_ERROR,help='Continue with other orbits after a failure (default: %(default)s)')
     p.add_argument('--overwrite',action='store_true',help='Reprocess and replace existing outputs')
     p.add_argument('--dry-run',action='store_true')
+    add_l0b_arguments(p)
     args = p.parse_args(argv)
     if not 1 <= args.month <= 12 or not 1 <= args.year <= 9999: p.error('Invalid year/month')
     if args.workers < 1 or (args.limit is not None and args.limit < 1): p.error('workers/limit must be positive')
     if args.orbits and any(o < 0 or o > 99999 for o in args.orbits): p.error('Orbit must be 0..99999')
+    check_l0b_arguments(p, args)
     args.soc_root = args.soc_root.expanduser().resolve()
     permanent = permanent_paths(args)
     print_storage(permanent, args)
     requested = {f'{o:05d}' for o in args.orbits} if args.orbits else None
-    groups = discover_orbits(input_folder(args,permanent),requested)
+    groups = discover_inputs(args,permanent,requested)
     if args.start_step == 2:
         for orbit,group in groups.items():
             q = INPUT_RE.fullmatch(group['q20'].name)
@@ -542,7 +669,7 @@ def main(argv=None):
         for orbit in list(groups)[:args.limit]:
             print(f'Orbit {orbit}: steps {args.start_step}..6')
             paths = {level:work_root/f'preview_{orbit}'/level for level in LEVELS}
-            if args.start_step == 0: print(subprocess.list2cmdline(make_glare_command(groups[orbit],paths,args)))
+            print_preparation(orbit,groups[orbit],paths,args)
             for step in range(max(1,args.start_step),7): print(subprocess.list2cmdline(make_command(step,paths,args.workers)))
         print('Dry run only; no files changed. Completion receipts are checked during a real run.')
         return 0

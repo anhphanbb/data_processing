@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run bounded batches of AWE orbits through L0C -> L3A/L3C (Python 3.10+).
+"""Run bounded batches of AWE orbits through L0C (or L0B with --input-level l0b) -> L3A/L3C (Python 3.10+).
 Keep run_awe_pipeline_orbit.py, 0_copy_and_remove_glare.py and the four processing scripts beside this file.
 """
 from __future__ import annotations
@@ -75,6 +75,11 @@ SAVE_L2A = False  # Keep L2A local unless server publication is requested.
 CONTINUE_ON_ERROR = True
 OVERWRITE = True  # Set True to reprocess and replace matching outputs
 START_STEP = 0  # 0: copy/remove glare; 1: existing L0C; 2: existing L0C + L0D
+# --input-level l0b runs l0b_to_l0c.py before step 0. Defaults live in the orbit runner;
+# edit these to change them for batch runs (the command-line options override both).
+L0B_SOURCE_ROOT = core.L0B_SOURCE_ROOT  # Month folder: ROOT/YYYY/MM_v02
+L0B_MAPS = core.L0B_MAPS
+L0B_ALTITUDE = core.L0B_ALTITUDE
 RESOLUTIONS = (2,10)
 MLSPB_MODE = 'boxes'  # 'trim' restores legacy frame trimming
 MIN_CLEAN_FRAMES = 100  # Minimum reference interval; tune after validation
@@ -83,7 +88,8 @@ EXTRA_ARGS = {2:['--mlspb-mode', MLSPB_MODE, '--min-clean-frames', str(MIN_CLEAN
 
 
 def configure_core():
-    for name in ('SCRIPTS','PYTHON_EXE','ML_PYTHON_EXE','RESOLUTIONS','EXTRA_ARGS'):
+    for name in ('SCRIPTS','PYTHON_EXE','ML_PYTHON_EXE','RESOLUTIONS','EXTRA_ARGS',
+                 'L0B_SOURCE_ROOT','L0B_MAPS','L0B_ALTITUDE'):
         setattr(core,name,globals()[name])
 
 
@@ -694,6 +700,8 @@ def main(argv=None):
         p.add_argument('--'+name,action=argparse.BooleanOptionalAction,default=value)
     p.add_argument('--overwrite',action=argparse.BooleanOptionalAction,default=OVERWRITE)
     p.add_argument('--dry-run',action='store_true')
+    configure_core()  # Before add_l0b_arguments, so the batch settings above become its defaults.
+    core.add_l0b_arguments(p)
     args = p.parse_args(argv)
     if not 1 <= args.month <= 12 or not 1 <= args.year <= 9999: p.error('Invalid year/month')
     if min(args.workers,args.orbits_at_a_time) < 1 or (args.limit is not None and args.limit < 1):
@@ -705,6 +713,9 @@ def main(argv=None):
         p.error('Per-stage workers must be positive')
     if args.max_processing_batches < 1: p.error('max-processing-batches must be positive')
     if args.orbits and any(o < 0 or o > 99999 for o in args.orbits): p.error('Orbit must be 0..99999')
+    core.check_l0b_arguments(p, args)
+    if core.from_l0b(args) and (args.ssh_host or args.ssh_root):
+        p.error('SSH input supplies L0C only; it cannot be combined with --input-level l0b')
     configure_core()
     args.soc_root = args.soc_root.expanduser().resolve()
     permanent = core.permanent_paths(args)
@@ -723,7 +734,7 @@ def main(argv=None):
         groups = args.ssh_source.discover(core.INPUT_RE, core.FILTERS, requested, args.year, args.month)
         print(f'SSH source: {args.ssh_host}:{args.ssh_root}; verified raw cache: {args.ssh_source.cache}',flush=True)
     else:
-        groups = core.discover_orbits(core.input_folder(args,permanent),requested)
+        groups = core.discover_inputs(args,permanent,requested)
     print(f'Batch size={args.orbits_at_a_time}; total file workers={args.workers}; '
           f'save L0C/L0D/L1F/L1R={args.save_l0c}/{args.save_l0d}/{args.save_l1f}/{args.save_l1r}',flush=True)
     print(f'CPU file workers by step: {args.step_workers}',flush=True)
@@ -738,8 +749,8 @@ def main(argv=None):
             paths = paths_in(work_root/f'preview_batch_{start//args.orbits_at_a_time+1}')
             if args.ssh_source is not None:
                 print('SSH dry run: remote inventory only; files download during preparation.')
-            elif args.start_step == 0:
-                for orbit in batch: print(subprocess.list2cmdline(core.make_glare_command(groups[orbit],paths,args)))
+            else:
+                for orbit in batch: core.print_preparation(orbit,groups[orbit],paths,args)
             for step in range(max(1,args.start_step),7):
                 print(subprocess.list2cmdline(command_for(step,paths,args,len(batch))))
         print('Dry run: no files changed. Completion receipts are checked during a real run.')
